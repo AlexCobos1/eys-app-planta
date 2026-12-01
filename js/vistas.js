@@ -77,6 +77,8 @@ function renderMiniHistorico(linea, op){
 function actualizarReadout(){
   const linea = document.getElementById('fLinea').value; const op = document.getElementById('fOP').value.trim(); const prog = buscarProgramacion(linea, op); const set = (id,val)=>{ document.getElementById(id).textContent = val; };
   if (prog){
+    const saldoEl = document.getElementById('cajaSaldo');
+    if (saldoEl) saldoEl.value = '';
     const estadoEl = document.getElementById('estadoOpActual'); const contenedorIniciar = document.getElementById('contenedorIniciarOp');
     if (contenedorIniciar){ if (prog.cerrada === true || prog.iniciada === true){ contenedorIniciar.style.display = 'none'; } else{ contenedorIniciar.style.display = 'block'; } }
     if (estadoEl){
@@ -84,7 +86,16 @@ function actualizarReadout(){
       else if (prog.iniciada === true){ estadoEl.innerHTML = '🟢 OP EN PRODUCCIÓN'; estadoEl.style.color = '#388e3c'; }
       else{ estadoEl.innerHTML = '⚪ OP NO INICIADA'; estadoEl.style.color = '#777'; }
     }
-    set('roProducto', prog.producto || '—'); set('roCantidad', fmtInt(prog.cantidad)); set('roUph', fmtInt(prog.uph) + ' u/h'); set('roObjetivoHora', fmtInt(prog.uph));
+    const metaActual = typeof calcularMetaHoraEnPunto === 'function'
+      ? calcularMetaHoraEnPunto(linea, prog, new Date())
+      : { metaHora: prog.uph, horaCorteLabel: '' };
+    const objetivoMostrar = metaActual.metaHora > 0 ? metaActual.metaHora : prog.uph;
+    const etiquetaCorte = metaActual.horaCorteLabel ? ` (corte ${metaActual.horaCorteLabel})` : '';
+
+    set('roProducto', prog.producto || '—');
+    set('roCantidad', fmtInt(prog.cantidad));
+    set('roUph', fmtInt(prog.uph) + ' u/h');
+    set('roObjetivoHora', `${fmtInt(objetivoMostrar)}${etiquetaCorte}`);
     const estadoHoraEl = document.getElementById('roEstadoHora');
     if (estadoHoraEl){
       const registrosOp = state.historico.filter(r => r.linea === linea && String(r.op).trim() === op).sort((a,b) => b.ts.localeCompare(a.ts)); const ultimoRegistro = registrosOp.length ? registrosOp[0] : null;
@@ -104,6 +115,8 @@ function actualizarReadout(){
     document.getElementById('ultimaCaja').value = ultima;
     
   } else {
+    const saldoEl = document.getElementById('cajaSaldo');
+    if (saldoEl) saldoEl.value = '';
     document.getElementById('infoUnidadesCaja').textContent = `Unidades x caja: --`;
     document.getElementById('ultimaCaja').value = '0';
     const estadoEl = document.getElementById('estadoOpActual'); if (estadoEl){ estadoEl.innerHTML = '⚪ SIN OP SELECCIONADA'; estadoEl.style.color = '#777'; }
@@ -113,12 +126,42 @@ function actualizarReadout(){
   }
   renderMiniHistorico(linea, op);
 }
+ async function manejarSubmitControl(e){
+  e.preventDefault();
+  ['errLinea','errOP','errAcumulado'].forEach(id=>{
+    const el = document.getElementById(id);
+    if (el) el.textContent = '';
+  });
 
-async function manejarSubmitControl(e){
-  e.preventDefault(); ['errLinea','errOP','errAcumulado'].forEach(id=>document.getElementById(id).textContent='');
-  const payload = { linea: document.getElementById('fLinea').value, op: document.getElementById('fOP').value, acumuladoStr: document.getElementById('fAcumulado').value, usuario: document.getElementById('fUsuario').value, observacion: document.getElementById('fObservacion').value };
+  const opVal = document.getElementById('fOP').value.trim();
+  const cajaActualInput = document.getElementById('cajaActual');
+  const cajaSaldoInput = document.getElementById('cajaSaldo');
+  const rawCajaIngresada = cajaActualInput ? cajaActualInput.value : '';
+  const rawSaldoIngresado = cajaSaldoInput ? cajaSaldoInput.value : '';
+  const saldoNum = rawSaldoIngresado !== '' ? Number(rawSaldoIngresado) : 0;
+
+  let obsTexto = (document.getElementById('fObservacion').value || '').trim();
+  if (!Number.isNaN(saldoNum) && saldoNum > 0) {
+    const etiquetaSaldo = `[Saldo fin OP: ${fmtInt(saldoNum)} und]`;
+    if (!obsTexto.includes(etiquetaSaldo)) {
+      obsTexto = obsTexto ? `${obsTexto} ${etiquetaSaldo}` : etiquetaSaldo;
+    }
+  }
+
+  const payload = {
+    linea: document.getElementById('fLinea').value,
+    op: opVal,
+    acumuladoStr: document.getElementById('fAcumulado').value,
+    usuario: document.getElementById('fUsuario').value,
+    observacion: obsTexto
+  };
+
   let res = registrarProduccion(payload);
-  if (res.ok === 'confirm'){ const confirmado = await modalConfirmar(res.title, res.message); if (!confirmado) return; res = registrarProduccion({...payload, forzarSobreproduccion:true}); }
+  if (res.ok === 'confirm'){
+    const confirmado = await modalConfirmar(res.title, res.message);
+    if (!confirmado) return;
+    res = registrarProduccion({...payload, forzarSobreproduccion:true});
+  }
   if (res.ok === false){
     if (res.title === 'Dato obligatorio' && res.message.indexOf('línea') !== -1) document.getElementById('errLinea').textContent = res.message;
     else if (res.title === 'Dato obligatorio') document.getElementById('errOP').textContent = res.message;
@@ -127,20 +170,35 @@ async function manejarSubmitControl(e){
     if (res.icon === 'error') await modalError(res.title, res.message); else await modalAlerta(res.title, res.message);
     return;
   }
-  state.usuario = payload.usuario; guardarUsuario(); 
-  document.getElementById('fAcumulado').value = ''; 
-  document.getElementById('fObservacion').value = '';
-  // --- NUEVO: ACTUALIZAR "ÚLTIMA CAJA" DESPUÉS DE GRABAR ---
-  const cajaIngresada = document.getElementById('cajaActual').value;
-  if (cajaIngresada) {
-    localStorage.setItem(`ultimaCaja_${payload.op}`, cajaIngresada);
-    document.getElementById('ultimaCaja').value = cajaIngresada;
-    document.getElementById('cajaActual').value = ''; // Limpiamos para el próximo registro
-  }
-  renderDashboard(); renderHistorico(); actualizarReadout();
-  await modalExito('Producción registrada', `Registro guardado correctamente.\nCantidad de la hora: ${fmtInt(res.cantidadHora)}\nCumplimiento: ${fmtPct1(res.cumplimiento)}`);
-}
 
+  state.usuario = payload.usuario;
+  guardarUsuario();
+  document.getElementById('fAcumulado').value = '';
+  document.getElementById('fObservacion').value = '';
+
+  if (rawCajaIngresada !== '' && payload.op) {
+    localStorage.setItem(`ultimaCaja_${payload.op}`, rawCajaIngresada);
+    document.getElementById('ultimaCaja').value = rawCajaIngresada;
+  }
+  if (cajaActualInput) cajaActualInput.value = '';
+  if (cajaSaldoInput) cajaSaldoInput.value = '';
+
+  renderDashboard();
+  renderHistorico();
+  actualizarReadout();
+
+  await modalExito('Producción registrada', `Registro guardado correctamente.\nCantidad de la hora: ${fmtInt(res.cantidadHora)}\nCumplimiento: ${fmtPct1(res.cumplimiento)}`);
+
+  if (!Number.isNaN(saldoNum) && saldoNum > 0) {
+    const cerrarAhora = await modalConfirmar(
+      'Cierre de OP con saldo',
+      `Registraste un saldo final de ${fmtInt(saldoNum)} unidades para la OP ${payload.op}.\n\n¿Deseas cerrar la OP ahora mismo?`
+    );
+    if (cerrarAhora) {
+      await cerrarOpActual();
+    }
+  }
+}
 async function cerrarOpActual(){
   const linea = document.getElementById('fLinea').value; const op = document.getElementById('fOP').value.trim();
   if (!linea || !op){ await modalAlerta('Seleccione una OP', 'Debe seleccionar una línea y una OP antes de cerrarla.'); return; }
@@ -224,4 +282,7 @@ async function mostrarDetalleCorte(corte) {
   await promesaModal; modalBox.style.maxWidth = widthOriginal; modalBox.style.width = '100%'; document.getElementById('modalMsg').innerHTML = ''; 
 }
 
-function renderTodo(){ renderDashboard(); actualizarOpOptions(); actualizarReadout(); renderHistorico(); renderProgramacion(); renderHistorialCortes(); }
+function renderTodo(){ renderDashboard(); actualizarOpOptions(); actualizarReadout(); renderHistorico(); renderProgramacion(); renderHistorialCortes(); 
+
+}
+

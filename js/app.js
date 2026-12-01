@@ -541,30 +541,65 @@ async function init(){
   actualizarReloj(); setInterval(actualizarReloj, 1000); setInterval(verificarActualizaciones, 20000);
 }
 init();
-// --- LÓGICA DE LA CALCULADORA DE CAJAS ---
-document.getElementById('cajaActual').addEventListener('input', function() {
-  const linea = document.getElementById('fLinea').value; 
+// --- LÓGICA DE LA CALCULADORA DE CAJAS + SALDO FINAL OP ---
+function recalcularUnidadesCajas() {
+  const linea = document.getElementById('fLinea').value;
   const op = document.getElementById('fOP').value.trim();
   const prog = buscarProgramacion(linea, op);
-  
-  if (prog && prog.undPorCaja > 0) {
-    const cajaIngresada = Number(this.value);
-    const ultimaCajaStr = document.getElementById('ultimaCaja').value;
-    const ultimaCaja = ultimaCajaStr === '' ? 0 : Number(ultimaCajaStr);
-    
-    // Si el operario escribe un número mayor a la última caja, el sistema calcula solo
-    if (cajaIngresada > ultimaCaja) {
-      const cajasNuevas = cajaIngresada - ultimaCaja;
-      const unidadesCalculadas = cajasNuevas * prog.undPorCaja;
-      
-      // Llenamos el campo bloqueado de unidades con el resultado matemático
-      document.getElementById('fAcumulado').value = unidadesCalculadas;
-    } else {
-      // Si borra el número o pone una caja menor, vaciamos el cálculo
-      document.getElementById('fAcumulado').value = '';
-    }
+  const inputAcumulado = document.getElementById('fAcumulado');
+  const errAcumulado = document.getElementById('errAcumulado');
+  const rawCajaActual = document.getElementById('cajaActual').value;
+  const rawSaldo = document.getElementById('cajaSaldo').value;
+
+  if (errAcumulado) errAcumulado.textContent = '';
+
+  if (!prog || !prog.undPorCaja || prog.undPorCaja <= 0) {
+    inputAcumulado.value = '';
+    return;
   }
-});
+
+  const ultimaCaja = Number(document.getElementById('ultimaCaja').value || 0);
+  const tieneCajaActual = rawCajaActual !== '';
+  const tieneSaldo = rawSaldo !== '';
+
+  if (!tieneCajaActual && !tieneSaldo) {
+    inputAcumulado.value = '';
+    return;
+  }
+
+  const cajaIngresada = tieneCajaActual ? Number(rawCajaActual) : ultimaCaja;
+  const saldoIngresado = tieneSaldo ? Number(rawSaldo) : 0;
+
+  if (Number.isNaN(cajaIngresada) || cajaIngresada < 0 || Number.isNaN(saldoIngresado) || saldoIngresado < 0) {
+    inputAcumulado.value = '';
+    return;
+  }
+
+  if (cajaIngresada < ultimaCaja) {
+    inputAcumulado.value = '';
+    if (errAcumulado) errAcumulado.textContent = `La Caja Actual (${cajaIngresada}) no puede ser menor a la Última Caja (${ultimaCaja}).`;
+    return;
+  }
+
+  if (tieneSaldo && saldoIngresado >= prog.undPorCaja) {
+    inputAcumulado.value = '';
+    if (errAcumulado) errAcumulado.textContent = `El saldo (${saldoIngresado}) debe ser menor a las unidades por caja (${prog.undPorCaja}). Súmalo como caja completa.`;
+    return;
+  }
+
+  const cajasNuevas = cajaIngresada - ultimaCaja;
+  const unidadesCalculadas = (cajasNuevas * prog.undPorCaja) + saldoIngresado;
+
+  if (unidadesCalculadas > 0) {
+    inputAcumulado.value = unidadesCalculadas;
+  } else {
+    inputAcumulado.value = '';
+  }
+}
+
+document.getElementById('cajaActual').addEventListener('input', recalcularUnidadesCajas);
+document.getElementById('cajaSaldo').addEventListener('input', recalcularUnidadesCajas);
+
 // --- LÓGICA DEL OJITO DE CONTRASEÑAS ---
 document.querySelectorAll('.toggle-password').forEach(btn => {
   btn.addEventListener('click', function() {

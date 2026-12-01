@@ -213,6 +213,94 @@ function calcularDescuentoAlimentacion(linea, fechaInicio, fechaFin) {
 
   return Math.min(descuentoHoras, 3.0);
 }
+// --- MEDICIÓN HORA A HORA ANCLADA A HORAS EN PUNTO ---
+function obtenerProximaHoraEnPunto(fechaBase){
+  const d = new Date(fechaBase);
+  if (d.getMinutes() > 0 || d.getSeconds() > 0 || d.getMilliseconds() > 0){
+    d.setHours(d.getHours() + 1, 0, 0, 0);
+  } else {
+    d.setMinutes(0, 0, 0);
+  }
+  return d;
+}
+
+function calcularHorasEfectivasHasta(linea, prog, fechaReferencia){
+  if (!prog || Number(prog.uph || 0) <= 0) return 0;
+
+  const tramosOp = state.historialOps.filter(
+    item => item.linea.trim().toUpperCase() === linea.trim().toUpperCase() && String(item.op).trim() === String(prog.op).trim()
+  );
+
+  let horasBrutas = 0;
+  let descuentoPausas = 0;
+
+  if (tramosOp.length > 0){
+    tramosOp.forEach(tramo => {
+      if (!tramo.inicioReal) return;
+      const inicio = new Date(tramo.inicioReal);
+      const finCrudo = tramo.finReal ? new Date(tramo.finReal) : fechaReferencia;
+      const fin = finCrudo < fechaReferencia ? finCrudo : fechaReferencia;
+      if (fin > inicio){
+        horasBrutas += (fin - inicio) / 3600000;
+        descuentoPausas += calcularDescuentoAlimentacion(linea, inicio, fin);
+      }
+    });
+  } else {
+    const inicioProg = new Date(fechaReferencia);
+    const hIni = Math.floor(Number(prog.horaInicio || 0));
+    const minIni = Math.round((Number(prog.horaInicio || 0) - hIni) * 60);
+    inicioProg.setHours(hIni, minIni, 0, 0);
+    if (String(prog.turno || '').toUpperCase() === 'T3' && inicioProg > fechaReferencia){
+      inicioProg.setDate(inicioProg.getDate() - 1);
+    }
+    if (fechaReferencia > inicioProg){
+      horasBrutas = (fechaReferencia - inicioProg) / 3600000;
+      descuentoPausas = calcularDescuentoAlimentacion(linea, inicioProg, fechaReferencia);
+    }
+  }
+
+  let horasNetas = Math.max(0, horasBrutas - descuentoPausas);
+  if (Number.isFinite(Number(prog.duracion)) && Number(prog.duracion) > 0){
+    horasNetas = Math.min(horasNetas, Number(prog.duracion));
+  }
+  return horasNetas;
+}
+
+function calcularMetaHoraEnPunto(linea, prog, ahora){
+  const uph = Number(prog.uph || 0);
+  if (uph <= 0) return { metaHora: 0, planAcumuladoHito: 0, horaCorteLabel: '--:--' };
+
+  const tramoActivo = state.historialOps.find(
+    item => item.linea.trim().toUpperCase() === linea.trim().toUpperCase() && String(item.op).trim() === String(prog.op).trim() && item.finReal === null
+  );
+  const inicioRef = tramoActivo && tramoActivo.inicioReal ? new Date(tramoActivo.inicioReal) : ahora;
+  const primeraHoraEnPunto = obtenerProximaHoraEnPunto(inicioRef);
+
+  // Si la hora actual aún no supera la primera hora en punto tras el inicio (ej. inició 14:30 y son las 14:50 -> hito 15:00),
+  // o si ya estamos en el tramo de esa hora en punto (ej. 14:30 -> 15:00), medimos hasta la hora en punto correspondiente.
+  const fechaHito = ahora <= primeraHoraEnPunto ? primeraHoraEnPunto : obtenerProximaHoraEnPunto(ahora);
+
+  const horasEfectivasHito = calcularHorasEfectivasHasta(linea, prog, fechaHito);
+  const horasEfectivasInicio = calcularHorasEfectivasHasta(linea, prog, inicioRef);
+
+  let planAcumuladoHito = horasEfectivasHito * uph;
+  if (Number(prog.cantidad) > 0 && planAcumuladoHito > Number(prog.cantidad)){
+    planAcumuladoHito = Number(prog.cantidad);
+  }
+
+  const horasDelTramoActual = Math.max(0, horasEfectivasHito - horasEfectivasInicio);
+  // Si ya pasó la primera hora en punto, el objetivo de la hora completa es 1 * uph (salvo que haya pausa/tope)
+  const metaHora = ahora > primeraHoraEnPunto ? Math.min(uph, horasDelTramoActual * uph || uph) : (horasDelTramoActual * uph);
+
+  const hh = String(fechaHito.getHours()).padStart(2, '0');
+  const mm = String(fechaHito.getMinutes()).padStart(2, '0');
+
+  return {
+    metaHora: Math.round(metaHora),
+    planAcumuladoHito,
+    horaCorteLabel: `${hh}:${mm}`
+  };
+}
 function registrarProduccion(opts){
   const { linea: lineaIn, op: opIn, acumuladoStr, usuario, observacion, timestamp, forzarSobreproduccion, guardar = true } = opts;
   const linea = (lineaIn || '').trim();
@@ -239,50 +327,28 @@ function registrarProduccion(opts){
     return { ok:'confirm', icon:'warning', title:'Confirmar sobreproducción', message:`El acumulado supera la cantidad programada de ${fmtInt(prog.cantidad)} unidades.\n¿Desea guardar el registro?`, pending:{ linea, op, acumuladoStr, usuario, observacion, timestamp, guardar } };
   }
 
-  const nowDec = toDecimalHour(ahora);
-  let planAcumulado = 0;
+  const metaHito = calcularMetaHoraEnPunto(linea, prog, ahora);
+  const planAcumulado = metaHito.planAcumuladoHito;
+  const objetivoHora = metaHito.metaHora > 0 ? metaHito.metaHora : Number(prog.uph || 0);
 
-  if (prog.uph > 0) {
-    let horasTranscurridas = 0;
-    let descuentoAlimentacion = 0; 
-    const tramosOp = state.historialOps.filter(item => item.linea === linea && String(item.op) === op);
-
-    if (tramosOp.length > 0) {
-      tramosOp.forEach(tramo => {
-        if (tramo.inicioReal) {
-          const inicio = new Date(tramo.inicioReal);
-          const fin = tramo.finReal ? new Date(tramo.finReal) : ahora;
-          horasTranscurridas += (fin - inicio) / 3600000;
-          descuentoAlimentacion += calcularDescuentoAlimentacion(linea, inicio, fin);
-        }
-      });
-    } else {
-      horasTranscurridas = nowDec - prog.horaInicio;
-      if (String(prog.turno || '').toUpperCase() === 'T3' && horasTranscurridas < 0) horasTranscurridas += 24;
-    }
-
-    horasTranscurridas -= descuentoAlimentacion;
-    if (horasTranscurridas < 0) horasTranscurridas = 0;
-    if (Number.isFinite(Number(prog.duracion)) && Number(prog.duracion) > 0) horasTranscurridas = Math.min(horasTranscurridas, Number(prog.duracion));
-    planAcumulado = horasTranscurridas * Number(prog.uph);
-    if (Number(prog.cantidad) > 0 && planAcumulado > Number(prog.cantidad)) planAcumulado = Number(prog.cantidad); 
-  }
-   //cumplimiento cantidad hora / en uph
   const diferencia = acumuladoNum - planAcumulado;
-  const uphObjetivo = Number(prog.uph || 0);
-  const cumplimiento = uphObjetivo > 0 ? Number(cantidadHora) / uphObjetivo : 0;
-  
+  const cumplimiento = objetivoHora > 0 ? Number(cantidadHora) / objetivoHora : 0;
+
   let estado = 'PENDIENTE';
-  if (uphObjetivo > 0) estado = cumplimiento >= 1 ? 'ADELANTADO' : (cumplimiento >= 0.95 ? 'EN TIEMPO' : 'ATRASADO');
+  if (objetivoHora > 0) {
+    estado = cumplimiento >= 1 ? 'ADELANTADO' : (cumplimiento >= 0.95 ? 'EN TIEMPO' : 'ATRASADO');
+  }
 
-
-  const objetivoHora = Number(prog.uph);
   let estadoHora = 'NO CUMPLE';
   let colorEstadoHora = 'rojo';
 
-  if (cantidadHora >= objetivoHora && cantidadHora <= (objetivoHora + 5)){ estadoHora = 'CUMPLE'; colorEstadoHora = 'verde'; }
-  else if (cantidadHora > (objetivoHora + 5)){ estadoHora = 'SUPERA'; colorEstadoHora = 'azul'; }
-
+  if (objetivoHora > 0 && cantidadHora >= objetivoHora && cantidadHora <= (objetivoHora + 5)) {
+    estadoHora = 'CUMPLE';
+    colorEstadoHora = 'verde';
+  } else if (objetivoHora > 0 && cantidadHora > (objetivoHora + 5)) {
+    estadoHora = 'SUPERA';
+    colorEstadoHora = 'azul';
+  }
   const record = {
     id: uid(), ts: ahora.toISOString(), fecha: fechaISO(ahora), fechaOperativa: obtenerFechaOperativa(ahora), hora: horaTexto(ahora),
     linea, op, acumulado: acumuladoNum, usuario: (usuario || '').trim() || 'Operador', observacion: (observacion || '').trim(),
